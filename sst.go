@@ -6,12 +6,54 @@ import (
 	"encoding/binary"
 	"encoding/gob"
 	"errors"
+	"fmt"
+	"hash/fnv"
 	"io"
 	"os"
 	"sort"
 )
 
-const indexInterval = 2
+const (
+	indexInterval = 2
+	bloomBits     = 128
+	bloomHashes   = 3
+)
+
+type BloomFilter struct {
+	bits []bool
+}
+
+func newBloomFilter() *BloomFilter {
+	return &BloomFilter{bits: make([]bool, bloomBits)}
+}
+
+func (b *BloomFilter) hashes(key any) (uint64, uint64) {
+	s := fmt.Sprintf("%v", key)
+	h1 := fnv.New64a()
+	h1.Write([]byte(s))
+	h2 := fnv.New64()
+	h2.Write([]byte(s))
+	return h1.Sum64(), h2.Sum64()
+}
+
+func (b *BloomFilter) Add(key any) {
+	h1, h2 := b.hashes(key)
+	for i := range bloomHashes {
+		idx := (h1 + uint64(i)*h2) % bloomBits
+		b.bits[idx] = true
+	}
+}
+
+func (b *BloomFilter) MightContain(key any) bool {
+	h1, h2 := b.hashes(key)
+	for i := range bloomHashes {
+		idx := (h1 + uint64(i)*h2) % bloomBits
+		if !b.bits[idx] {
+			return false
+		}
+	}
+	return true
+}
 
 var (
 	ErrNotFound = errors.New("key not found")
@@ -26,6 +68,7 @@ type indexEntry[K cmp.Ordered] struct {
 type SSTable[K cmp.Ordered, V any] struct {
 	path  string
 	index []indexEntry[K]
+	bloom *BloomFilter
 }
 
 type Pair[K cmp.Ordered, V any] struct {
@@ -50,10 +93,12 @@ func writeSSTable[K cmp.Ordered, V any](memtable *MemTable[K, V], path string) (
 	})
 
 	var index []indexEntry[K]
+	bloom := newBloomFilter()
 	var offset int64
 	var lenBuf [4]byte
 
 	for i, pair := range pairs {
+		bloom.Add(pair.Key)
 		if i%indexInterval == 0 {
 			index = append(index, indexEntry[K]{Key: pair.Key, Offset: offset})
 		}
@@ -74,7 +119,7 @@ func writeSSTable[K cmp.Ordered, V any](memtable *MemTable[K, V], path string) (
 		offset += int64(4 + len(data))
 	}
 
-	return &SSTable[K, V]{path: path, index: index}, nil
+	return &SSTable[K, V]{path: path, index: index, bloom: bloom}, nil
 }
 
 func readPair[K cmp.Ordered, V any](file *os.File) (Pair[K, V], error) {
@@ -95,6 +140,11 @@ func readPair[K cmp.Ordered, V any](file *os.File) (Pair[K, V], error) {
 }
 
 func (s *SSTable[K, V]) Get(key K) (V, error) {
+	if s.bloom != nil && !s.bloom.MightContain(key) {
+		var zero V
+		return zero, ErrNotFound
+	}
+
 	file, err := os.Open(s.path)
 	if err != nil {
 		var zero V
