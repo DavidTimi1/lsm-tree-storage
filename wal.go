@@ -7,6 +7,7 @@ import (
 	"os"
 )
 
+// the write ahead log struct
 type WAL[K cmp.Ordered, V any] struct {
 	path    string
 	file    *os.File
@@ -32,6 +33,7 @@ func (w *WAL[K, V]) Append(key K, value V) error {
 	return w.file.Sync()
 }
 
+// repopulates the memtable from the existing wal on start
 func (w *WAL[K, V]) Replay(memtable *MemTable[K, V]) error {
 	if _, err := w.file.Seek(0, io.SeekStart); err != nil {
 		return err
@@ -54,6 +56,7 @@ func (w *WAL[K, V]) Reset() error {
 	if err := w.file.Close(); err != nil {
 		return err
 	}
+	// opens and cleans out the file
 	file, err := os.OpenFile(w.path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
 	if err != nil {
 		return err

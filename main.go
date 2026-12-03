@@ -2,12 +2,12 @@ package main
 
 import (
 	"cmp"
-	"encoding/gob"
 	"fmt"
 	"io"
 	"os"
 )
 
+// in memory storage
 type MemTable[K cmp.Ordered, V any] struct {
 	data map[K]V // generic key type
 }
@@ -18,7 +18,7 @@ func (m *MemTable[K, V]) Put(key K, value V) {
 
 func (m *MemTable[K, V]) Get(key K) (V, bool) {
 	value, ok := m.data[key]
-	var zero V
+	var zero V // getting the zero value for the V data type whatever it may be
 
 	if !ok {
 		return zero, false
@@ -26,12 +26,15 @@ func (m *MemTable[K, V]) Get(key K) (V, bool) {
 	return value, true
 }
 
+// create a new memtable
+// is a reciever function that uses the generic type parameters K and V
 func NewMemTable[K cmp.Ordered, V any]() *MemTable[K, V] {
 	return &MemTable[K, V]{
-		data: make(map[K]V),
+		data: make(map[K]V), // uses make not new to ensure that the map is initialized
 	}
 }
 
+// create the umbrella d struct with the memtables, sttabes, manifest and other fields
 type DB[K cmp.Ordered, V any] struct {
 	memtable *MemTable[K, V]
 	sstables []*SSTable[K, V]
@@ -142,10 +145,9 @@ func (db *DB[K, V]) Compact() error {
 		if err != nil {
 			return err
 		}
-		decoder := gob.NewDecoder(file)
 		for {
-			var pair Pair[K, V]
-			if err := decoder.Decode(&pair); err != nil {
+			pair, err := readPair[K, V](file)
+			if err != nil {
 				if err == io.EOF {
 					break
 				}

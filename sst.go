@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/binary"
 	"encoding/gob"
 	"errors"
 	"io"
@@ -9,13 +11,21 @@ import (
 	"sort"
 )
 
+const indexInterval = 2
+
 var (
 	ErrNotFound = errors.New("key not found")
 	ErrDeleted  = errors.New("key deleted")
 )
 
+type indexEntry[K cmp.Ordered] struct {
+	Key    K
+	Offset int64
+}
+
 type SSTable[K cmp.Ordered, V any] struct {
-	path string
+	path  string
+	index []indexEntry[K]
 }
 
 type Pair[K cmp.Ordered, V any] struct {
@@ -24,66 +34,113 @@ type Pair[K cmp.Ordered, V any] struct {
 }
 
 func writeSSTable[K cmp.Ordered, V any](memtable *MemTable[K, V], path string) (*SSTable[K, V], error) {
-    file, err := os.Create(path)
-    if err != nil {
-        return nil, err
-    }
-    defer file.Close()
+	file, err := os.Create(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
 
-    pairs := make([]Pair[K, V], 0, len(memtable.data))
-    for k, v := range memtable.data {
-        pairs = append(pairs, Pair[K, V]{Key: k, Value: v})
-    }
+	pairs := make([]Pair[K, V], 0, len(memtable.data))
+	for k, v := range memtable.data {
+		pairs = append(pairs, Pair[K, V]{Key: k, Value: v})
+	}
 
-    sort.Slice(pairs, func(i, j int) bool {
-        return pairs[i].Key < pairs[j].Key
-    })
+	sort.Slice(pairs, func(i, j int) bool {
+		return pairs[i].Key < pairs[j].Key
+	})
 
-    encoder := gob.NewEncoder(file)
-    for _, pair := range pairs {
-        if err := encoder.Encode(pair); err != nil {
-            return nil, err
-        }
-    }
+	var index []indexEntry[K]
+	var offset int64
+	var lenBuf [4]byte
 
-    return &SSTable[K, V]{path: path}, nil
+	for i, pair := range pairs {
+		if i%indexInterval == 0 {
+			index = append(index, indexEntry[K]{Key: pair.Key, Offset: offset})
+		}
+
+		var buf bytes.Buffer
+		if err := gob.NewEncoder(&buf).Encode(pair); err != nil {
+			return nil, err
+		}
+		data := buf.Bytes()
+		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(data)))
+
+		if _, err := file.Write(lenBuf[:]); err != nil {
+			return nil, err
+		}
+		if _, err := file.Write(data); err != nil {
+			return nil, err
+		}
+		offset += int64(4 + len(data))
+	}
+
+	return &SSTable[K, V]{path: path, index: index}, nil
 }
 
+func readPair[K cmp.Ordered, V any](file *os.File) (Pair[K, V], error) {
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(file, lenBuf[:]); err != nil {
+		return Pair[K, V]{}, err
+	}
+	size := binary.LittleEndian.Uint32(lenBuf[:])
+	data := make([]byte, size)
+	if _, err := io.ReadFull(file, data); err != nil {
+		return Pair[K, V]{}, err
+	}
+	var pair Pair[K, V]
+	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&pair); err != nil {
+		return Pair[K, V]{}, err
+	}
+	return pair, nil
+}
 
 func (s *SSTable[K, V]) Get(key K) (V, error) {
-    file, err := os.Open(s.path)
-    if err != nil {
-        var zero V
-        return zero, err
-    }
-    defer file.Close()
+	file, err := os.Open(s.path)
+	if err != nil {
+		var zero V
+		return zero, err
+	}
+	defer file.Close()
 
-    decoder := gob.NewDecoder(file)
+	if len(s.index) > 0 {
+		// Binary search for the largest indexed key <= key.
+		idx := sort.Search(len(s.index), func(i int) bool {
+			return s.index[i].Key > key
+		}) - 1
+		if idx < 0 {
+			var zero V
+			return zero, ErrNotFound
+		}
+		if _, err := file.Seek(s.index[idx].Offset, io.SeekStart); err != nil {
+			var zero V
+			return zero, err
+		}
+	}
 
-    for {
-        var pair Pair[K, V]
-        if err := decoder.Decode(&pair); err != nil {
-            if err == io.EOF {
-                break
-            }
-            var zero V
-            return zero, err
-        }
+	for {
+		pair, err := readPair[K, V](file)
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			var zero V
+			return zero, err
+		}
 
-        if pair.Key == key {
-            var zero V
-            if any(pair.Value) == any(zero) {
-                return zero, ErrDeleted
-            }
-            return pair.Value, nil
-        }
+		if pair.Key == key {
+			var zero V
+			if any(pair.Value) == any(zero) {
+				return zero, ErrDeleted
+			}
+			return pair.Value, nil
+		}
 
-        if pair.Key > key {
-            var zero V
-            return zero, ErrNotFound
-        }
-    }
+		if pair.Key > key {
+			var zero V
+			return zero, ErrNotFound
+		}
+	}
 
-    var zero V
-    return zero, ErrNotFound
+	var zero V
+	return zero, ErrNotFound
 }
