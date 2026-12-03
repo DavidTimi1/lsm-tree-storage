@@ -26,8 +26,8 @@ func OpenWAL[K cmp.Ordered, V any](path string) (*WAL[K, V], error) {
 	}, nil
 }
 
-func (w *WAL[K, V]) Append(key K, value V) error {
-	if err := w.encoder.Encode(Pair[K, V]{Key: key, Value: value}); err != nil {
+func (w *WAL[K, V]) Append(key K, value V, deleted bool) error {
+	if err := w.encoder.Encode(Pair[K, V]{Key: key, Value: value, Deleted: deleted}); err != nil {
 		return err
 	}
 	return w.file.Sync()
@@ -47,7 +47,11 @@ func (w *WAL[K, V]) Replay(memtable *MemTable[K, V]) error {
 			}
 			return err
 		}
-		memtable.Put(pair.Key, pair.Value)
+		if pair.Deleted {
+			memtable.Delete(pair.Key)
+		} else {
+			memtable.Put(pair.Key, pair.Value)
+		}
 	}
 	return nil
 }

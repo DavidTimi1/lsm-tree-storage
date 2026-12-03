@@ -74,8 +74,9 @@ type SSTable[K cmp.Ordered, V any] struct {
 }
 
 type Pair[K cmp.Ordered, V any] struct {
-	Key   K
-	Value V
+	Key     K
+	Value   V
+	Deleted bool
 }
 
 func writeSSTable[K cmp.Ordered, V any](memtable *MemTable[K, V], path string) (*SSTable[K, V], error) {
@@ -86,8 +87,8 @@ func writeSSTable[K cmp.Ordered, V any](memtable *MemTable[K, V], path string) (
 	defer file.Close()
 
 	pairs := make([]Pair[K, V], 0, len(memtable.data))
-	for k, v := range memtable.data {
-		pairs = append(pairs, Pair[K, V]{Key: k, Value: v})
+	for k, entry := range memtable.data {
+		pairs = append(pairs, Pair[K, V]{Key: k, Value: entry.value, Deleted: entry.deleted})
 	}
 
 	sort.Slice(pairs, func(i, j int) bool {
@@ -182,8 +183,8 @@ func (s *SSTable[K, V]) Get(key K) (V, error) {
 		}
 
 		if pair.Key == key {
-			var zero V
-			if any(pair.Value) == any(zero) {
+			if pair.Deleted {
+				var zero V
 				return zero, ErrDeleted
 			}
 			return pair.Value, nil

@@ -7,30 +7,39 @@ import (
 	"os"
 )
 
+type memEntry[V any] struct {
+	value   V
+	deleted bool
+}
+
 // in memory storage
 type MemTable[K cmp.Ordered, V any] struct {
-	data map[K]V // generic key type
+	data map[K]memEntry[V] // generic key type
 }
 
 func (m *MemTable[K, V]) Put(key K, value V) {
-	m.data[key] = value
+	m.data[key] = memEntry[V]{value: value, deleted: false}
 }
 
-func (m *MemTable[K, V]) Get(key K) (V, bool) {
-	value, ok := m.data[key]
-	var zero V // getting the zero value for the V data type whatever it may be
+func (m *MemTable[K, V]) Delete(key K) {
+	var zero V
+	m.data[key] = memEntry[V]{value: zero, deleted: true}
+}
 
+func (m *MemTable[K, V]) Get(key K) (V, bool, bool) {
+	entry, ok := m.data[key]
 	if !ok {
-		return zero, false
+		var zero V
+		return zero, false, false
 	}
-	return value, true
+	return entry.value, entry.deleted, true
 }
 
 // create a new memtable
 // is a reciever function that uses the generic type parameters K and V
 func NewMemTable[K cmp.Ordered, V any]() *MemTable[K, V] {
 	return &MemTable[K, V]{
-		data: make(map[K]V), // uses make not new to ensure that the map is initialized
+		data: make(map[K]memEntry[V]), // uses make not new to ensure that the map is initialized
 	}
 }
 
@@ -85,10 +94,18 @@ func (db *DB[K, V]) sstPaths() []string {
 }
 
 func (db *DB[K, V]) Put(key K, value V) error {
-	if err := db.wal.Append(key, value); err != nil {
+	return db.write(key, value, false)
+}
+
+func (db *DB[K, V]) write(key K, value V, deleted bool) error {
+	if err := db.wal.Append(key, value, deleted); err != nil {
 		return err
 	}
-	db.memtable.Put(key, value)
+	if deleted {
+		db.memtable.Delete(key)
+	} else {
+		db.memtable.Put(key, value)
+	}
 	if len(db.memtable.data) >= db.maxSize {
 		sstPath := fmt.Sprintf("sst_%d.db", db.nextSST)
 		db.nextSST++
@@ -109,9 +126,9 @@ func (db *DB[K, V]) Put(key K, value V) error {
 }
 
 func (db *DB[K, V]) Get(key K) (V, error) {
-	if val, ok := db.memtable.Get(key); ok {
-		var zero V
-		if any(val) == any(zero) {
+	if val, deleted, ok := db.memtable.Get(key); ok {
+		if deleted {
+			var zero V
 			return zero, ErrDeleted
 		}
 		return val, nil
@@ -138,7 +155,7 @@ func (db *DB[K, V]) Get(key K) (V, error) {
 
 func (db *DB[K, V]) Delete(key K) error {
 	var zero V
-	return db.Put(key, zero)
+	return db.write(key, zero, true)
 }
 
 func (db *DB[K, V]) Compact() error {
@@ -177,7 +194,11 @@ func (db *DB[K, V]) compactLevel(level int) error {
 				file.Close()
 				return err
 			}
-			merged.Put(pair.Key, pair.Value)
+			if pair.Deleted {
+				merged.Delete(pair.Key)
+			} else {
+				merged.Put(pair.Key, pair.Value)
+			}
 		}
 		file.Close()
 	}
@@ -191,9 +212,8 @@ func (db *DB[K, V]) compactLevel(level int) error {
 		}
 	}
 	if isBottom {
-		var zero V
-		for k, v := range merged.data {
-			if any(v) == any(zero) {
+		for k, entry := range merged.data {
+			if entry.deleted {
 				delete(merged.data, k)
 			}
 		}
