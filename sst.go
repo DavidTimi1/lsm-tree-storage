@@ -14,11 +14,12 @@ import (
 )
 
 const (
-	indexInterval = 2
-	bloomBits     = 128
-	bloomHashes   = 3
+	indexInterval = 2   // record byte offset every N keys for the sparse index
+	bloomBits     = 128 // size of the bit array (m)
+	bloomHashes   = 3   // number of hash positions per key (k)
 )
 
+// BloomFilter lets us skip SSTables that definitely do not contain a key
 type BloomFilter struct {
 	bits []bool
 }
@@ -27,6 +28,7 @@ func newBloomFilter() *BloomFilter {
 	return &BloomFilter{bits: make([]bool, bloomBits)}
 }
 
+// hashes generates two 64-bit FNV hashes for double hashing: (h1 + i*h2) % m
 func (b *BloomFilter) hashes(key any) (uint64, uint64) {
 	s := fmt.Sprintf("%v", key)
 	h1 := fnv.New64a()
@@ -62,7 +64,7 @@ var (
 
 type indexEntry[K cmp.Ordered] struct {
 	Key    K
-	Offset int64
+	Offset int64 // byte offset in the SSTable file
 }
 
 type SSTable[K cmp.Ordered, V any] struct {
@@ -103,6 +105,7 @@ func writeSSTable[K cmp.Ordered, V any](memtable *MemTable[K, V], path string) (
 			index = append(index, indexEntry[K]{Key: pair.Key, Offset: offset})
 		}
 
+		// prefix each gob record with its 4-byte length so Seek lands on clean boundaries
 		var buf bytes.Buffer
 		if err := gob.NewEncoder(&buf).Encode(pair); err != nil {
 			return nil, err
@@ -140,6 +143,7 @@ func readPair[K cmp.Ordered, V any](file *os.File) (Pair[K, V], error) {
 }
 
 func (s *SSTable[K, V]) Get(key K) (V, error) {
+	// skip disk I/O if Bloom filter says the key is definitely absent
 	if s.bloom != nil && !s.bloom.MightContain(key) {
 		var zero V
 		return zero, ErrNotFound
