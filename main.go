@@ -35,9 +35,11 @@ func NewMemTable[K cmp.Ordered, V any]() *MemTable[K, V] {
 }
 
 // create the umbrella d struct with the memtables, sttabes, manifest and other fields
+const numLevels = 3
+
 type DB[K cmp.Ordered, V any] struct {
 	memtable *MemTable[K, V]
-	sstables []*SSTable[K, V]
+	levels   [][]*SSTable[K, V]
 	wal      *WAL[K, V]
 	manifest *Manifest
 	maxSize  int
@@ -60,9 +62,11 @@ func NewDB[K cmp.Ordered, V any](walPath, manifestPath string, maxSize int) (*DB
 		wal.Close()
 		return nil, err
 	}
+	levels := make([][]*SSTable[K, V], numLevels)
+	levels[0] = loadSSTables[K, V](sstPaths)
 	return &DB[K, V]{
 		memtable: memtable,
-		sstables: loadSSTables[K, V](sstPaths),
+		levels:   levels,
 		wal:      wal,
 		manifest: manifest,
 		maxSize:  maxSize,
@@ -71,9 +75,11 @@ func NewDB[K cmp.Ordered, V any](walPath, manifestPath string, maxSize int) (*DB
 }
 
 func (db *DB[K, V]) sstPaths() []string {
-	paths := make([]string, len(db.sstables))
-	for i, s := range db.sstables {
-		paths[i] = s.path
+	var paths []string
+	for _, lvl := range db.levels {
+		for _, s := range lvl {
+			paths = append(paths, s.path)
+		}
 	}
 	return paths
 }
@@ -90,7 +96,7 @@ func (db *DB[K, V]) Put(key K, value V) error {
 		if err != nil {
 			return err
 		}
-		db.sstables = append(db.sstables, sst)
+		db.levels[0] = append(db.levels[0], sst)
 		if err := db.manifest.Save(db.sstPaths()); err != nil {
 			return err
 		}
@@ -110,18 +116,20 @@ func (db *DB[K, V]) Get(key K) (V, error) {
 		}
 		return val, nil
 	}
-	for i := len(db.sstables) - 1; i >= 0; i-- {
-		val, err := db.sstables[i].Get(key)
-		if err == nil {
-			return val, nil
-		}
-		if err == ErrDeleted {
-			var zero V
-			return zero, ErrDeleted
-		}
-		if err != ErrNotFound {
-			var zero V
-			return zero, err
+	for _, lvl := range db.levels {
+		for i := len(lvl) - 1; i >= 0; i-- {
+			val, err := lvl[i].Get(key)
+			if err == nil {
+				return val, nil
+			}
+			if err == ErrDeleted {
+				var zero V
+				return zero, ErrDeleted
+			}
+			if err != ErrNotFound {
+				var zero V
+				return zero, err
+			}
 		}
 	}
 	var zero V
@@ -134,13 +142,28 @@ func (db *DB[K, V]) Delete(key K) error {
 }
 
 func (db *DB[K, V]) Compact() error {
-	if len(db.sstables) <= 1 {
+	for lvl := 0; lvl < numLevels-1; lvl++ {
+		if len(db.levels[lvl]) == 0 {
+			continue
+		}
+		if err := db.compactLevel(lvl); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (db *DB[K, V]) compactLevel(level int) error {
+	if level >= numLevels-1 || len(db.levels[level]) == 0 {
 		return nil
 	}
 
 	merged := NewMemTable[K, V]()
-	// Read oldest to newest so newer entries overwrite older ones.
-	for _, sst := range db.sstables {
+	// Read target level (L+1) first, then source level (L) so newer entries overwrite older ones.
+	toMerge := append([]*SSTable[K, V]{}, db.levels[level+1]...)
+	toMerge = append(toMerge, db.levels[level]...)
+
+	for _, sst := range toMerge {
 		file, err := os.Open(sst.path)
 		if err != nil {
 			return err
@@ -159,11 +182,20 @@ func (db *DB[K, V]) Compact() error {
 		file.Close()
 	}
 
-	// Safe to drop tombstones because we compacted all SSTables down to the bottom-most level.
-	var zero V
-	for k, v := range merged.data {
-		if any(v) == any(zero) {
-			delete(merged.data, k)
+	// Only drop tombstones if there are no older SSTables below level+1.
+	isBottom := true
+	for deeper := level + 2; deeper < numLevels; deeper++ {
+		if len(db.levels[deeper]) > 0 {
+			isBottom = false
+			break
+		}
+	}
+	if isBottom {
+		var zero V
+		for k, v := range merged.data {
+			if any(v) == any(zero) {
+				delete(merged.data, k)
+			}
 		}
 	}
 
@@ -174,12 +206,12 @@ func (db *DB[K, V]) Compact() error {
 		return err
 	}
 
-	oldSSTs := db.sstables
-	db.sstables = []*SSTable[K, V]{compactedSST}
+	db.levels[level] = nil
+	db.levels[level+1] = []*SSTable[K, V]{compactedSST}
 	if err := db.manifest.Save(db.sstPaths()); err != nil {
 		return err
 	}
-	for _, old := range oldSSTs {
+	for _, old := range toMerge {
 		os.Remove(old.path)
 	}
 	return nil
