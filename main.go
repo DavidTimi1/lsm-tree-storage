@@ -7,39 +7,35 @@ import (
 	"os"
 )
 
-type memEntry[V any] struct {
-	value   V
-	deleted bool
-}
-
-// in memory storage
+// in memory storage backed by a sorted SkipList
 type MemTable[K cmp.Ordered, V any] struct {
-	data map[K]memEntry[V] // generic key type
+	list *SkipList[K, V]
 }
 
 func (m *MemTable[K, V]) Put(key K, value V) {
-	m.data[key] = memEntry[V]{value: value, deleted: false}
+	m.list.Put(key, value, false)
 }
 
 func (m *MemTable[K, V]) Delete(key K) {
 	var zero V
-	m.data[key] = memEntry[V]{value: zero, deleted: true}
+	m.list.Put(key, zero, true)
 }
 
 func (m *MemTable[K, V]) Get(key K) (V, bool, bool) {
-	entry, ok := m.data[key]
-	if !ok {
-		var zero V
-		return zero, false, false
-	}
-	return entry.value, entry.deleted, true
+	return m.list.Get(key)
 }
 
-// create a new memtable
-// is a reciever function that uses the generic type parameters K and V
+func (m *MemTable[K, V]) Len() int {
+	return m.list.Len()
+}
+
+func (m *MemTable[K, V]) Entries() []Pair[K, V] {
+	return m.list.Entries()
+}
+
 func NewMemTable[K cmp.Ordered, V any]() *MemTable[K, V] {
 	return &MemTable[K, V]{
-		data: make(map[K]memEntry[V]), // uses make not new to ensure that the map is initialized
+		list: NewSkipList[K, V](),
 	}
 }
 
@@ -106,7 +102,7 @@ func (db *DB[K, V]) write(key K, value V, deleted bool) error {
 	} else {
 		db.memtable.Put(key, value)
 	}
-	if len(db.memtable.data) >= db.maxSize {
+	if db.memtable.Len() >= db.maxSize {
 		sstPath := fmt.Sprintf("sst_%d.db", db.nextSST)
 		db.nextSST++
 		sst, err := writeSSTable(db.memtable, sstPath)
@@ -212,11 +208,13 @@ func (db *DB[K, V]) compactLevel(level int) error {
 		}
 	}
 	if isBottom {
-		for k, entry := range merged.data {
-			if entry.deleted {
-				delete(merged.data, k)
+		filtered := NewMemTable[K, V]()
+		for _, entry := range merged.Entries() {
+			if !entry.Deleted {
+				filtered.Put(entry.Key, entry.Value)
 			}
 		}
+		merged = filtered
 	}
 
 	compactedPath := fmt.Sprintf("sst_%d.db", db.nextSST)

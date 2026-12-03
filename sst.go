@@ -86,14 +86,8 @@ func writeSSTable[K cmp.Ordered, V any](memtable *MemTable[K, V], path string) (
 	}
 	defer file.Close()
 
-	pairs := make([]Pair[K, V], 0, len(memtable.data))
-	for k, entry := range memtable.data {
-		pairs = append(pairs, Pair[K, V]{Key: k, Value: entry.value, Deleted: entry.deleted})
-	}
-
-	sort.Slice(pairs, func(i, j int) bool {
-		return pairs[i].Key < pairs[j].Key
-	})
+	// SkipList already maintains keys in sorted order — O(N) flush, no sort needed
+	pairs := memtable.Entries()
 
 	var index []indexEntry[K]
 	bloom := newBloomFilter()
