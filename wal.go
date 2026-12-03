@@ -1,0 +1,69 @@
+package main
+
+import (
+	"cmp"
+	"encoding/gob"
+	"io"
+	"os"
+)
+
+type WAL[K cmp.Ordered, V any] struct {
+	path    string
+	file    *os.File
+	encoder *gob.Encoder
+}
+
+func OpenWAL[K cmp.Ordered, V any](path string) (*WAL[K, V], error) {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0644)
+	if err != nil {
+		return nil, err
+	}
+	return &WAL[K, V]{
+		path:    path,
+		file:    file,
+		encoder: gob.NewEncoder(file),
+	}, nil
+}
+
+func (w *WAL[K, V]) Append(key K, value V) error {
+	if err := w.encoder.Encode(Pair[K, V]{Key: key, Value: value}); err != nil {
+		return err
+	}
+	return w.file.Sync()
+}
+
+func (w *WAL[K, V]) Replay(memtable *MemTable[K, V]) error {
+	if _, err := w.file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	decoder := gob.NewDecoder(w.file)
+	for {
+		var pair Pair[K, V]
+		if err := decoder.Decode(&pair); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return err
+		}
+		memtable.Put(pair.Key, pair.Value)
+	}
+	return nil
+}
+
+func (w *WAL[K, V]) Reset() error {
+	if err := w.file.Close(); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(w.path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
+	if err != nil {
+		return err
+	}
+	w.file = file
+	w.encoder = gob.NewEncoder(file)
+	return nil
+}
+
+func (w *WAL[K, V]) Close() error {
+	return w.file.Close()
+}
+
